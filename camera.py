@@ -3,7 +3,7 @@ Câmera com detecção de:
   - Seres humanos (esqueleto do corpo + caixa ao redor de cada pessoa)
   - Sinais com a mão (joinha, paz, mão aberta, punho, apontar, "eu te amo"...)
   - Sinais com a cabeça (SIM = acenar, NÃO = balançar, inclinar, olhar para os lados)
-  - Sinal de PERGUNTA: levante a mão aberta acima da cabeça (como em sala de aula)
+  - Sinal de PERGUNTA: mostre a mão aberta para a câmera (em qualquer posição)
     e segure por ~1 segundo. O programa passa a ouvir o microfone e transforma
     a fala em texto (para de ouvir sozinho quando você fica em silêncio).
 
@@ -28,6 +28,7 @@ import time
 import unicodedata
 import urllib.request
 from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
 import mediapipe as mp
@@ -43,11 +44,11 @@ from mediapipe.tasks.python import vision
 FONTE_CAMERA = 0  # 0 = primeira webcam
 # câmera IP: FONTE_CAMERA = "rtsp://usuario:senha@IP:554/caminho"
 ESPELHAR = True  # espelha a imagem (modo "selfie"), mais natural na webcam
-MAX_PESSOAS = 3
+MAX_PESSOAS = 2
 MAX_MAOS = 2
 
 # Sinal de pergunta + fala
-SEGURAR_PERGUNTA_S = 1.0   # tempo com a mão levantada para disparar
+SEGURAR_PERGUNTA_S = 2.0   # tempo com a mão aberta para disparar
 IDIOMA_FALA = "pt-BR"
 TAXA_AUDIO = 16000         # Hz
 MAX_FALA_S = 15            # tempo máximo de gravação
@@ -57,11 +58,21 @@ MOSTRAR_TEXTO_S = 10       # quanto tempo o texto transcrito fica na tela
 # Cada pergunta transcrita vira uma linha JSON neste arquivo (para enviar a uma API depois)
 ARQUIVO_PERGUNTAS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "perguntas.jsonl")
 # Cada pergunta transcrita é enviada (POST JSON {"question": ...}) para esta API
-URL_API_PERGUNTA = "http://localhost:8080/ask"
-TIMEOUT_API_S = 30
-# A resposta da API ("answer") é falada com a voz do Windows (System.Speech)
+URL_API_PERGUNTA = "http://localhost:8080/ai/ask"
+TIMEOUT_API_S = 180       # o modelo local (LM Studio) pode levar minutos em respostas longas
+# Instrução enviada junto com a pergunta para a IA responder de forma curta (vai ser falada)
+INSTRUCAO_RESPOSTA = ("Responda em português, de forma bem curta e direta, em no máximo "
+                      "2 ou 3 frases simples, sem listas, tabelas ou fórmulas, "
+                      "pois a resposta será lida em voz alta.")
+# A resposta da API ("answer") é falada com a voz do Windows (SAPI)
 FALAR_RESPOSTA = True
+VOZ_FALA = "Daniel"        # voz masculina pt-BR; se não existir, usa qualquer voz pt-BR
 VELOCIDADE_FALA = 1        # de -10 (bem devagar) a 10 (bem rápido)
+# As respostas ficam numeradas em ordem de chamada (1, 2, 3...) e podem ser lidas com
+#   GET http://<ip deste PC>:PORTA_RESPOSTAS/resposta      -> todas, em ordem
+#   GET http://<ip deste PC>:PORTA_RESPOSTAS/resposta/2    -> só a resposta número 2
+#   GET http://<ip deste PC>:PORTA_RESPOSTAS/resposta/ultima -> a mais recente
+PORTA_RESPOSTAS = 7050
 
 PASTA_MODELOS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "modelos")
 URL_BASE = "https://storage.googleapis.com/mediapipe-models"
@@ -224,8 +235,8 @@ class DetectorCabeca:
 # Sinal de pergunta (mão levantada) e transcrição da fala
 # --------------------------------------------------------------------------
 class DetectorPergunta:
-    """Dispara quando uma mão aberta fica levantada (palma acima do nariz)
-    por SEGURAR_PERGUNTA_S segundos."""
+    """Dispara quando uma mão aberta aparece (em qualquer posição da imagem)
+    e fica assim por SEGURAR_PERGUNTA_S segundos."""
 
     TOLERANCIA_S = 0.4  # o modelo "perde" a mão por alguns quadros; não zera na hora
 
@@ -236,18 +247,10 @@ class DetectorPergunta:
 
     def atualizar(self, res_gestos, res_rosto, agora):
         """Retorna (disparou, progresso de 0 a 1)."""
-        # Altura do nariz (ponto 1) do rosto mais alto; sem rosto, 40% da imagem
-        nivel = min((r[1].y for r in res_rosto.face_landmarks), default=0.4)
-        levantada = aberta_baixa = False
-        for pontos, gestos in zip(res_gestos.hand_landmarks, res_gestos.gestures):
-            if not (gestos and gestos[0].category_name == "Open_Palm"):
-                continue
-            if pontos[9].y < nivel:  # centro da palma acima do nariz
-                levantada = True
-            else:
-                aberta_baixa = True
+        aberta = any(gestos and gestos[0].category_name == "Open_Palm"
+                     for gestos in res_gestos.gestures)
 
-        if levantada:
+        if aberta:
             self.visto_em = agora
             if self.desde is None:
                 self.desde = agora
@@ -255,7 +258,6 @@ class DetectorPergunta:
             self.desde = None
 
         if self.desde is None:
-            self.dica = "Mao aberta: levante acima da cabeca" if aberta_baixa else ""
             return False, 0.0
         self.dica = ""
         progresso = min((agora - self.desde) / SEGURAR_PERGUNTA_S, 1.0)
@@ -326,6 +328,9 @@ class OuvintePergunta:
             print(f"Pergunta: {texto}")
             enviado, resposta = enviar_pergunta(texto)
             guardar_pergunta(texto, enviado)
+            if resposta:
+                numero = registrar_resposta(texto, resposta)
+                print(f"Resposta numero {numero} disponivel em /resposta/{numero}")
             self._terminar("pronto", texto)
             if resposta and FALAR_RESPOSTA:
                 self.falador.falar(resposta)
@@ -345,19 +350,26 @@ class OuvintePergunta:
 
 
 class Falador:
-    """Fala um texto em voz alta com a voz pt-BR do Windows, num processo
-    separado do PowerShell (assim dá para interromper a qualquer momento)."""
+    """Fala um texto em voz alta com uma voz pt-BR do Windows, num processo
+    separado do PowerShell (assim dá para interromper a qualquer momento).
+    Usa o SAPI com as vozes "OneCore", que incluem a voz masculina Daniel
+    (o System.Speech só enxerga a voz feminina Maria)."""
 
     SCRIPT = (
-        "Add-Type -AssemblyName System.Speech; "
-        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        "$v = $s.GetInstalledVoices() | Where-Object {{ $_.VoiceInfo.Culture.Name -eq 'pt-BR' }} "
-        "| Select-Object -First 1; "
-        "if ($v) {{ $s.SelectVoice($v.VoiceInfo.Name) }}; "
+        "$s = New-Object -ComObject SAPI.SpVoice; "
+        "$vozes = @(); "
+        "foreach ($id in 'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices', "
+        "'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices') {{ "
+        "try {{ $c = New-Object -ComObject SAPI.SpObjectTokenCategory; $c.SetId($id, $false); "
+        "$vozes += @($c.EnumerateTokens()) }} catch {{}} }}; "
+        "$v = $vozes | Where-Object {{ $_.GetDescription() -like '*{voz}*' }} | Select-Object -First 1; "
+        "if (-not $v) {{ $v = $vozes | Where-Object {{ $_.GetDescription() -match 'Portug|Brazil' }} "
+        "| Select-Object -First 1 }}; "
+        "if ($v) {{ $s.Voice = $v }}; "
         "$s.Rate = {velocidade}; "
         "$t = [IO.File]::ReadAllText('{arquivo}', [Text.Encoding]::UTF8); "
         "Remove-Item -LiteralPath '{arquivo}'; "
-        "$s.Speak($t)"
+        "[void]$s.Speak($t)"
     )
 
     def __init__(self):
@@ -376,6 +388,7 @@ class Falador:
                                          delete=False) as arquivo:
             arquivo.write(texto)
         script = self.SCRIPT.format(velocidade=int(VELOCIDADE_FALA),
+                                    voz=VOZ_FALA.replace("'", "''"),
                                     arquivo=arquivo.name.replace("'", "''"))
         try:
             self.processo = subprocess.Popen(
@@ -417,7 +430,8 @@ def limpar_para_fala(texto):
 def enviar_pergunta(texto):
     """Envia a pergunta para a API em URL_API_PERGUNTA.
     Retorna (deu certo, texto do campo "answer" ou "")."""
-    corpo = json.dumps({"question": texto}, ensure_ascii=False).encode("utf-8")
+    pergunta = f"{texto}\n\n({INSTRUCAO_RESPOSTA})" if INSTRUCAO_RESPOSTA else texto
+    corpo = json.dumps({"question": pergunta}, ensure_ascii=False).encode("utf-8")
     requisicao = urllib.request.Request(
         URL_API_PERGUNTA, data=corpo, method="POST",
         headers={"Content-Type": "application/json; charset=utf-8"})
@@ -454,6 +468,68 @@ def guardar_pergunta(texto, enviado=False):
     return registro
 
 
+# --------------------------------------------------------------------------
+# Respostas numeradas, servidas por HTTP (GET /resposta)
+# --------------------------------------------------------------------------
+RESPOSTAS = []                  # em ordem de chamada: a primeira é a número 1
+_TRAVA_RESPOSTAS = threading.Lock()
+
+
+def registrar_resposta(pergunta, resposta):
+    """Guarda a resposta com o próximo número da sequência e devolve esse número."""
+    with _TRAVA_RESPOSTAS:
+        numero = len(RESPOSTAS) + 1
+        RESPOSTAS.append({
+            "numero": numero,
+            "pergunta": pergunta,
+            "resposta": resposta,
+            "data_hora": datetime.now().astimezone().isoformat(timespec="seconds"),
+        })
+    return numero
+
+
+class ServidorRespostas(BaseHTTPRequestHandler):
+    def do_GET(self):
+        partes = [p for p in self.path.split("?")[0].split("/") if p]
+        if not partes or partes[0] != "resposta" or len(partes) > 2:
+            return self._enviar(404, {"erro": "Use GET /resposta, /resposta/<numero> ou /resposta/ultima"})
+        with _TRAVA_RESPOSTAS:
+            respostas = list(RESPOSTAS)
+        if len(partes) == 1:
+            return self._enviar(200, respostas)
+        if partes[1] == "ultima":
+            if not respostas:
+                return self._enviar(404, {"erro": "Ainda nao ha respostas"})
+            return self._enviar(200, respostas[-1])
+        if partes[1].isdigit() and 1 <= int(partes[1]) <= len(respostas):
+            return self._enviar(200, respostas[int(partes[1]) - 1])
+        return self._enviar(404, {"erro": f"Resposta {partes[1]} nao existe "
+                                          f"(ha {len(respostas)} respostas)"})
+
+    def _enviar(self, status, dados):
+        corpo = json.dumps(dados, ensure_ascii=False, indent=2).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(corpo)))
+        self.end_headers()
+        self.wfile.write(corpo)
+
+    def log_message(self, formato, *args):  # não polui o terminal a cada GET
+        pass
+
+
+def iniciar_servidor_respostas():
+    try:
+        servidor = ThreadingHTTPServer(("0.0.0.0", PORTA_RESPOSTAS), ServidorRespostas)
+    except OSError as e:
+        print(f"Nao foi possivel abrir a porta {PORTA_RESPOSTAS} para as respostas: {e}")
+        return None
+    threading.Thread(target=servidor.serve_forever, daemon=True).start()
+    print(f"Respostas disponiveis em http://localhost:{PORTA_RESPOSTAS}/resposta")
+    return servidor
+
+
 def sem_acentos(texto):
     """O cv2.putText não desenha acentos; troca por letras simples."""
     return unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode("ascii")
@@ -482,13 +558,13 @@ def desenhar_pergunta(img, ouvinte, progresso, agora):
     if ouvinte.estado == "transcrevendo":
         escrever(img, "? Transcrevendo...", (largura - 230, 37), AMARELO)
         return
-    if progresso > 0:  # mão levantada: barra enchendo até disparar
+    if progresso > 0:  # mão aberta: barra enchendo até disparar
         x1, x2 = largura - 240, largura - 20
         cv2.rectangle(img, (x1, 20), (x2, 40), BRANCO, 1)
         cv2.rectangle(img, (x1, 20), (x1 + int((x2 - x1) * progresso), 40), AZUL, -1)
         escrever(img, "? Segure para perguntar", (x1, 62), AZUL)
     elif ouvinte.estado == "parado" or agora >= ouvinte.mostrar_ate:
-        escrever(img, "Perguntar: mao aberta no alto ou tecla P",
+        escrever(img, "Perguntar: mostre a mao aberta ou tecla P",
                  (largura - 400, altura - 15), BRANCO, 0.5, 1)
     if ouvinte.estado in ("pronto", "erro") and agora < ouvinte.mostrar_ate:
         cor = BRANCO if ouvinte.estado == "pronto" else VERMELHO
@@ -600,6 +676,7 @@ def main():
     detector_pergunta = DetectorPergunta()
     falador = Falador()
     ouvinte = OuvintePergunta(falador)
+    servidor = iniciar_servidor_respostas()
 
     camera = cv2.VideoCapture(FONTE_CAMERA)
     if not camera.isOpened():
@@ -661,6 +738,8 @@ def main():
             falador.parar()
 
     falador.parar()
+    if servidor:
+        servidor.shutdown()
     camera.release()
     cv2.destroyAllWindows()
     pose.close()
