@@ -18,6 +18,7 @@ Aperte "q" para sair.
 import json
 import math
 import os
+import random
 import re
 import subprocess
 import tempfile
@@ -91,6 +92,24 @@ GESTOS_PT = {
     "Pointing_Up": "Apontando para cima",
     "Victory": "Paz / V",
     "ILoveYou": "Eu te amo",
+}
+
+# Frases pré-programadas faladas quando um gesto é feito (e segurado por SEGURAR_GESTO_S).
+# Se houver mais de uma frase, uma delas é sorteada. Para desligar um gesto, apague a linha.
+# "Open_Palm" fica de fora porque é o sinal de pergunta.
+# "SIM" / "NAO" são os sinais com a cabeça (acenar / balançar).
+FALAR_GESTOS = True
+SEGURAR_GESTO_S = 0.8      # tempo segurando o gesto para ele falar
+INTERVALO_GESTO_S = 6.0    # não repete a frase do mesmo gesto antes desse tempo
+FRASES_GESTOS = {
+    "Thumb_Up": ["Joinha! Valeu!", "Beleza, tudo certo!", "Show de bola!"],
+    "Thumb_Down": ["Poxa, que pena.", "Ih, não gostou? Vamos melhorar."],
+    "Victory": ["Paz e amor!", "Tô de boa!"],
+    "ILoveYou": ["Eu também te amo!", "Que fofo! Obrigado!"],
+    "Pointing_Up": ["Opa, tive uma ideia!", "Olha lá em cima!"],
+    "Closed_Fist": ["Força!", "Vamos com tudo!"],
+    "SIM": ["Combinado!", "Entendido."],
+    "NAO": ["Tudo bem, sem problemas.", "Ok, deixa pra lá."],
 }
 
 # Conexões do esqueleto do corpo (índices dos pontos do PoseLandmarker)
@@ -267,6 +286,61 @@ class DetectorPergunta:
         return False, progresso
 
 
+class FalasGestos:
+    """Fala uma frase pré-programada (FRASES_GESTOS) quando um gesto da mão é
+    segurado por SEGURAR_GESTO_S, ou quando a cabeça faz SIM / NÃO."""
+
+    TOLERANCIA_S = 0.4  # o modelo "perde" a mão por alguns quadros; não zera na hora
+    MOSTRAR_S = 4.0     # quanto tempo a frase fica na tela
+
+    def __init__(self, falador):
+        self.falador = falador
+        self.atual = None       # gesto sendo segurado agora
+        self.desde = 0.0
+        self.visto_em = 0.0
+        self.ja_falou = False   # fala só uma vez por "segurada"
+        self.ultima_vez = {}    # gesto -> quando falou pela última vez
+        self.frase = ""
+        self.mostrar_ate = 0.0
+
+    def atualizar(self, res_gestos, sinais_cabeca, agora, pode_falar):
+        # Gesto de mão mais confiante entre os que têm frase
+        melhor = None
+        for gestos in res_gestos.gestures:
+            if gestos and gestos[0].category_name in FRASES_GESTOS:
+                if melhor is None or gestos[0].score > melhor.score:
+                    melhor = gestos[0]
+        gesto = melhor.category_name if melhor else None
+
+        if gesto:
+            if gesto != self.atual:
+                self.atual, self.desde, self.ja_falou = gesto, agora, False
+            self.visto_em = agora
+        elif self.atual and agora - self.visto_em > self.TOLERANCIA_S:
+            self.atual = None
+
+        if not pode_falar:
+            return
+        if self.atual and not self.ja_falou and agora - self.desde >= SEGURAR_GESTO_S:
+            self.ja_falou = True
+            self._falar(self.atual, agora)
+            return
+        for sinal in sinais_cabeca:
+            for chave in ("SIM", "NAO"):
+                if sinal.startswith(chave) and chave in FRASES_GESTOS:
+                    self._falar(chave, agora)
+                    return
+
+    def _falar(self, gesto, agora):
+        if agora - self.ultima_vez.get(gesto, -1e9) < INTERVALO_GESTO_S:
+            return
+        self.ultima_vez[gesto] = agora
+        self.frase = random.choice(FRASES_GESTOS[gesto])
+        self.mostrar_ate = agora + self.MOSTRAR_S
+        print(f"Gesto {gesto}: {self.frase}")
+        self.falador.falar(self.frase)
+
+
 class OuvintePergunta:
     """Grava o microfone em segundo plano e transforma a fala em texto."""
 
@@ -394,7 +468,7 @@ class Falador:
             self.processo = subprocess.Popen(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            print("Falando a resposta... (tecla S para parar)")
+            print("Falando... (tecla S para parar)")
         except OSError as e:
             print(f"Nao foi possivel falar a resposta: {e}")
             os.remove(arquivo.name)
@@ -676,6 +750,7 @@ def main():
     detector_pergunta = DetectorPergunta()
     falador = Falador()
     ouvinte = OuvintePergunta(falador)
+    falas_gestos = FalasGestos(falador)
     servidor = iniciar_servidor_respostas()
 
     camera = cv2.VideoCapture(FONTE_CAMERA)
@@ -722,8 +797,18 @@ def main():
             if disparou:
                 ouvinte.iniciar()
         desenhar_pergunta(frame, ouvinte, progresso, agora)
+
+        # Frases dos gestos: não fala enquanto ouve a pergunta (o microfone pegaria)
+        # nem por cima de outra fala (ex.: a resposta da IA)
+        if FALAR_GESTOS:
+            falas_gestos.atualizar(res_gestos, sinais_cabeca, agora,
+                                   pode_falar=not ouvinte.ocupado and not falador.falando)
+        frase_gesto = agora < falas_gestos.mostrar_ate
+        if frase_gesto:
+            escrever(frame, sem_acentos(f'"{falas_gestos.frase}"'),
+                     (10, frame.shape[0] - 75), VERDE, 0.8, 2)
         if falador.falando and not ouvinte.ocupado and progresso == 0:
-            escrever(frame, "Falando a resposta (S = parar)",
+            escrever(frame, "Falando (S = parar)" if frase_gesto else "Falando a resposta (S = parar)",
                      (frame.shape[1] - 370, 37), VERDE)
         if detector_pergunta.dica and not ouvinte.ocupado:
             escrever(frame, detector_pergunta.dica, (10, frame.shape[0] - 45), AZUL)
